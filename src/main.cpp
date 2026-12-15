@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include "scripthook.h" // From GameXueRen/grw-scripthook
 
 SH_REQUIRES_API(SH_API_VERSION);
@@ -172,6 +174,55 @@ void CleanupSharedMemory() {
 
 float ClampFloat(float v, float lo, float hi) {
     return std::min(hi, std::max(lo, v));
+}
+
+bool BuildIniPath(HMODULE hModule, char* outPath, DWORD outSize, const char* fallbackName) {
+    DWORD len = GetModuleFileNameA(hModule, outPath, outSize);
+    if (len == 0 || len >= outSize) {
+        std::snprintf(outPath, outSize, "%s", fallbackName);
+        return true;
+    }
+    char* lastSlash = std::strrchr(outPath, '\\');
+    char* lastDot = std::strrchr(outPath, '.');
+    if (lastDot && (!lastSlash || lastDot > lastSlash)) {
+        size_t baseLen = static_cast<size_t>(lastDot - outPath);
+        if (baseLen + 5 <= outSize) {
+            std::memcpy(lastDot, ".ini", 5);
+            return true;
+        }
+    }
+    std::snprintf(outPath, outSize, "%s", fallbackName);
+    return true;
+}
+
+float ReadIniFloat(const char* iniPath, const char* section, const char* key, float defaultVal, float minVal, float maxVal) {
+    char buf[64]{};
+    DWORD n = GetPrivateProfileStringA(section, key, "", buf, sizeof(buf), iniPath);
+    if (n == 0) {
+        return defaultVal;
+    }
+    char* end = nullptr;
+    float parsed = std::strtof(buf, &end);
+    if (end == buf || !std::isfinite(parsed)) {
+        return defaultVal;
+    }
+    return ClampFloat(parsed, minVal, maxVal);
+}
+
+void LoadConfig(HMODULE hModule) {
+    char iniPath[MAX_PATH]{};
+    BuildIniPath(hModule, iniPath, MAX_PATH, "GRW_Suppression.ini");
+
+    constexpr const char* kSection = "Suppression";
+    int enabled = GetPrivateProfileIntA(kSection, "Enabled", 1, iniPath);
+    g_enabled.store(enabled != 0, std::memory_order_relaxed);
+    g_maxRadius.store(ReadIniFloat(iniPath, kSection, "TriggerRadius", 3.5f, 1.0f, 8.0f), std::memory_order_relaxed);
+    g_buildRate.store(ReadIniFloat(iniPath, kSection, "BuildupPerShot", 0.30f, 0.05f, 0.80f), std::memory_order_relaxed);
+    g_decayRate.store(ReadIniFloat(iniPath, kSection, "DecayRate", 0.22f, 0.05f, 1.00f), std::memory_order_relaxed);
+    g_holdDuration.store(ReadIniFloat(iniPath, kSection, "HoldDuration", 0.55f, 0.0f, 2.0f), std::memory_order_relaxed);
+    g_flinchStrength.store(ReadIniFloat(iniPath, kSection, "FlinchStrength", 1.0f, 0.0f, 3.0f), std::memory_order_relaxed);
+    g_swayStrength.store(ReadIniFloat(iniPath, kSection, "AimSwayStrength", 1.0f, 0.0f, 3.0f), std::memory_order_relaxed);
+    g_fovPunchStrength.store(ReadIniFloat(iniPath, kSection, "TunnelFovPunch", 3.5f, 0.0f, 10.0f), std::memory_order_relaxed);
 }
 
 float DistPoint(ShVec3 a, ShVec3 b) {
@@ -478,7 +529,9 @@ void OnDrawUI(void* /*user*/) {
     }
 }
 
-void PluginStartup() {
+void PluginStartup(HMODULE hModule) {
+    LoadConfig(hModule);
+
     if (!InitShApi()) {
         return;
     }
@@ -495,7 +548,8 @@ void PluginStartup() {
 
     g_menuId = g_sh.MenuCreate(kPluginTitle);
     if (g_menuId != 0) {
-        g_sh.MenuToggle(g_menuId, "Enable Suppression", 1, OnMenuToggleEnabled, nullptr);
+        int enabledInt = g_enabled.load(std::memory_order_relaxed) ? 1 : 0;
+        g_sh.MenuToggle(g_menuId, "Enable Suppression", enabledInt, OnMenuToggleEnabled, nullptr);
         g_sh.MenuToggle(g_menuId, "Settings Window", 0, OnMenuToggleWindow, nullptr);
     }
 
@@ -530,7 +584,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     switch (ul_reason_for_call) {
         case DLL_PROCESS_ATTACH:
             DisableThreadLibraryCalls(hModule);
-            PluginStartup();
+            PluginStartup(hModule);
             break;
         case DLL_PROCESS_DETACH:
             PluginShutdown(lpReserved != nullptr);
