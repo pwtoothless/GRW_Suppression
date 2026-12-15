@@ -11,7 +11,8 @@ This repository provides two `.cpp` implementations in `src\` and their prebuilt
    - **Camera Flinch & Sway**: Applies damped pitch/roll flinch kicks on near misses and sustained aim sway while suppressed.
    - **Tunnel-Vision FOV Punch**: Narrows the camera FOV proportionally to the current suppression level.
    - **State-Aware Overrides**: Automatically releases camera rotation and FOV overrides when disabled, in the pause/F4 menu, or while using the drone, binoculars, map, or loadout.
-   - **Live Tuning UI**: Adds a `Squad Suppression Mod` entry to the `F4` ScriptHook menu with toggles for **Enable Suppression** and **Settings Window** (live sliders for trigger radius, buildup, decay rate, hold duration, flinch strength, aim sway strength, and FOV punch).
+   - **Built-in D3D11 Radial Vignette**: Renders a smooth, aspect-aware fullscreen vignette directly via Direct3D 11 as suppression builds, creeping inward from the screen edges. Fully customizable in-game (intensity, clear radius, softness, response curve, heartbeat pulse, RGB tint, plus a **Preview Vignette (Test)** toggle and **Reset Vignette Defaults** button) and persisted to `[Vignette]` in `GRW_Suppression.ini`.
+   - **Live Tuning UI & INI Auto-Save**: Adds a `Squad Suppression Mod` entry to the `F4` ScriptHook menu with toggles for **Enable Suppression** and **Settings Window** (live sliders for trigger radius, buildup, decay rate, hold duration, flinch strength, aim sway strength, FOV punch, and all vignette parameters). Changes made in-game are automatically saved back to `GRW_Suppression.ini`.
    - **Optional ReShade Integration**: Publishes the current suppression level (`0.0`–`1.0`) as a `float` in Windows shared memory at `Local\GRW_SuppressionLevel`.
    - **PvP Mode Blacklist**: Automatically disabled in Ghost War and Mercenaries modes.
 
@@ -19,6 +20,8 @@ This repository provides two `.cpp` implementations in `src\` and their prebuilt
    - **Optional Export Probing**: Dynamically probes `dinput8.dll` at runtime for `ShOnFire`, camera override (`ShCameraHookInstall` / `ShCameraAngles` / `ShCameraApply` / `ShCameraReleaseFields`), and HUD (`ShHudCreate` / `ShHudSet` / `ShHudColour` / `ShHudShow`) exports.
    - **Thread-Safe Shot Queue**: Buffers enemy NPC/turret fire events and evaluates 3D closest point of approach to the player on each frame.
    - **HUD & Camera Shake**: Displays a bottom-left `SUPPRESSED: <N>%` indicator and applies subtle camera shake when the corresponding optional APIs are available.
+   - **Built-in D3D11 Radial Vignette**: Includes the same customizable D3D11 fullscreen vignette (`[Vignette]` section in `GRW_Suppression_gpt.ini`) with live **Preview Vignette (Test)** and **Reset Vignette Defaults** controls in its Settings Window.
+   - **Live Tuning UI**: Adds a `Suppression Prototype (GPT)` entry to the `F4` ScriptHook menu (when `ShMenu*` / `ShDraw*` exports are available) with toggles for **Enable Suppression** and **Settings Window** (live controls for HUD visibility, near-miss radius, suppression decay, suppression gain, camera shake, and all vignette parameters).
 
 ## Configuration (`.ini`)
 
@@ -69,6 +72,31 @@ ShowHud=1
 | `SuppressionGain` | `0.35` | `0.05` – `1.0` | Suppression added per near-miss (scaled by proximity) |
 | `MaxCameraShakeDeg` | `1.2` | `0.0` – `5.0` | Maximum camera shake amplitude in degrees |
 | `ShowHud` | `1` | `0` or `1` | Shows (`1`) or hides (`0`) the HUD suppression indicator |
+
+### `[Vignette]` (Both `GRW_Suppression.ini` and `GRW_Suppression_gpt.ini`)
+
+```ini
+[Vignette]
+Enabled=1
+Intensity=0.78
+Radius=0.45
+Softness=0.38
+Curve=1.00
+Pulse=0.15
+ColorR=0.00
+ColorG=0.00
+ColorB=0.00
+```
+
+| Key | Default | Range | Description |
+| --- | --- | --- | --- |
+| `Enabled` | `1` | `0` or `1` | Enables (`1`) or disables (`0`) the built-in D3D11 vignette |
+| `Intensity` | `0.78` | `0.0` – `1.0` | Maximum corner opacity at full suppression |
+| `Radius` | `0.45` | `0.15` – `0.95` | Inner clear radius at full suppression (smaller = tighter tunnel) |
+| `Softness` | `0.38` | `0.05` – `0.80` | Edge feathering width |
+| `Curve` | `1.00` | `0.50` – `2.50` | Suppression-to-vignette response curve exponent (`>1` delays onset) |
+| `Pulse` | `0.15` | `0.0` – `1.0` | Subtle rhythmic pulse strength at high suppression |
+| `ColorR` / `ColorG` / `ColorB` | `0.00` | `0.0` – `1.0` | RGB tint (`0, 0, 0` = pure black) |
 
 ## Requirements
 

@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include "vignette_dx11.h"
 
 // namespace {
 
@@ -72,12 +73,33 @@ using HudSetFn = int (__cdecl*)(std::uint32_t hud, const char* text);
 using HudColourFn = int (__cdecl*)(std::uint32_t hud, std::uint32_t rgb);
 using HudShowFn = int (__cdecl*)(std::uint32_t hud, int visible);
 
+using MenuFn = void (__cdecl*)(std::uint32_t menu, std::uint32_t item, int value, void* user);
+using MenuCreateFn = std::uint32_t (__cdecl*)(const char* title);
+using MenuToggleFn = int (__cdecl*)(std::uint32_t menu, const char* label, int initial, MenuFn fn, void* user);
+using MenuSetValueFn = int (__cdecl*)(std::uint32_t menu, const char* label, int value);
+using MenuDestroyFn = int (__cdecl*)(std::uint32_t menu);
+
+using DrawFn = void (__cdecl*)(void* user);
+using DrawAddFn = int (__cdecl*)(const char* name, DrawFn fn, void* user);
+using DrawDelFn = int (__cdecl*)(const char* name);
+using DrawShowFn = int (__cdecl*)(const char* name, int show);
+using DrawTextFn = void (__cdecl*)(const char* text);
+using DrawSpacingFn = void (__cdecl*)();
+using DrawRectFn = void (__cdecl*)(float w, float h, std::uint32_t col, float maxW);
+using DrawToggleFn = int (__cdecl*)(const char* label, int* v);
+using DrawSliderFn = int (__cdecl*)(const char* label, float* v, float lo, float hi);
+using DrawButtonFn = int (__cdecl*)(const char* label);
+using DrawSeparatorFn = void (__cdecl*)();
+
 constexpr int kKindNpc = 2;       // SH_KIND_NPC in ScriptHook's entity-kind enum
 constexpr int kKindTurret = 6;    // SH_KIND_TURRET
 constexpr float kNearMissRadius = 2.4f;  // metres from the player's body
 constexpr float kSuppressionDecay = 0.38f; // meter units per second
 constexpr std::uint32_t kCameraRotateField = 0x02; // SH_CAM_ROT in upstream API
 constexpr int kHudBottomLeft = 2;  // SH_HUD_BOTTOMLEFT in upstream API
+constexpr std::uint32_t kDrawColHi = 0x8CF0FFu;
+constexpr std::uint32_t kDrawColWarn = 0xFFD25Au;
+constexpr const char* kMenuTitle = "Suppression Prototype (GPT)";
 
 struct PendingShot {
     Vec3 origin{};
@@ -112,6 +134,24 @@ HudColourFn g_hudColour = nullptr;
 HudShowFn g_hudShow = nullptr;
 std::uint32_t g_hudId = 0;
 
+MenuCreateFn g_menuCreate = nullptr;
+MenuToggleFn g_menuToggle = nullptr;
+MenuSetValueFn g_menuSetValue = nullptr;
+MenuDestroyFn g_menuDestroy = nullptr;
+std::uint32_t g_menuId = 0;
+
+DrawAddFn g_drawAdd = nullptr;
+DrawDelFn g_drawDel = nullptr;
+DrawShowFn g_drawShow = nullptr;
+DrawTextFn g_drawText = nullptr;
+DrawSpacingFn g_drawSpacing = nullptr;
+DrawRectFn g_drawRect = nullptr;
+DrawToggleFn g_drawToggle = nullptr;
+DrawSliderFn g_drawSlider = nullptr;
+DrawButtonFn g_drawButton = nullptr;
+DrawSeparatorFn g_drawSeparator = nullptr;
+bool g_drawAdded = false;
+
 bool g_fireEventsReady = false;
 float g_suppression = 0.0f; // 0..1; touched only by the frame callback
 ULONGLONG g_previousTick = 0;
@@ -128,6 +168,11 @@ bool g_hooksAttempted = false;
 float g_shakePhase = 0.0f;
 float g_lastPitchOff = 0.0f;
 float g_lastYawOff = 0.0f;
+
+// Vignette settings loaded from GRW_Suppression_gpt.ini
+vignette_dx11::VignetteParams g_vigParams{};
+bool g_vigPreview = false;
+float g_vigTimeSec = 0.0f;
 
 float Dot(const Vec3& a, const Vec3& b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
@@ -191,6 +236,17 @@ void LoadConfig(HMODULE hModule) {
     g_suppressionGain = ReadIniFloat(iniPath, kSection, "SuppressionGain", 0.35f, 0.05f, 1.0f);
     g_maxCameraShakeDeg = ReadIniFloat(iniPath, kSection, "MaxCameraShakeDeg", 1.2f, 0.0f, 5.0f);
     g_showHud = GetPrivateProfileIntA(kSection, "ShowHud", 1, iniPath) != 0;
+
+    constexpr const char* kVigSection = "Vignette";
+    g_vigParams.enabled = GetPrivateProfileIntA(kVigSection, "Enabled", 1, iniPath) != 0;
+    g_vigParams.intensity = ReadIniFloat(iniPath, kVigSection, "Intensity", 0.78f, 0.0f, 1.0f);
+    g_vigParams.radius = ReadIniFloat(iniPath, kVigSection, "Radius", 0.45f, 0.15f, 0.95f);
+    g_vigParams.softness = ReadIniFloat(iniPath, kVigSection, "Softness", 0.38f, 0.05f, 0.80f);
+    g_vigParams.curve = ReadIniFloat(iniPath, kVigSection, "Curve", 1.0f, 0.50f, 2.50f);
+    g_vigParams.pulse = ReadIniFloat(iniPath, kVigSection, "Pulse", 0.15f, 0.0f, 1.0f);
+    g_vigParams.colorR = ReadIniFloat(iniPath, kVigSection, "ColorR", 0.0f, 0.0f, 1.0f);
+    g_vigParams.colorG = ReadIniFloat(iniPath, kVigSection, "ColorG", 0.0f, 0.0f, 1.0f);
+    g_vigParams.colorB = ReadIniFloat(iniPath, kVigSection, "ColorB", 0.0f, 0.0f, 1.0f);
 }
 
 float DistanceToShotSegment(const Vec3& point, const Vec3& origin, const Vec3& dir, float range) {
@@ -252,6 +308,7 @@ void __cdecl OnFrame(void* /*user*/) {
         if (g_cameraHookInstall && g_cameraAngles && g_cameraApply && g_cameraReleaseFields) {
             g_cameraReady = (g_cameraHookInstall() != 0);
         }
+        vignette_dx11::InstallHook();
     }
 
     ULONGLONG now = GetTickCount64();
@@ -260,9 +317,11 @@ void __cdecl OnFrame(void* /*user*/) {
         dt = ClampFloat(static_cast<float>(now - g_previousTick) / 1000.0f, 0.0f, 0.1f);
     }
     g_previousTick = now;
+    g_vigTimeSec += dt;
 
     if (!g_enabled) {
         g_suppression = 0.0f;
+        vignette_dx11::SetState(0.0f, g_vigTimeSec, g_vigParams);
         ReleaseCamera();
         if (g_hudId != 0 && g_hudShow) {
             g_hudShow(g_hudId, 0);
@@ -301,6 +360,7 @@ void __cdecl OnFrame(void* /*user*/) {
     if (g_suppression > 0.0f) {
         g_suppression = std::max(0.0f, g_suppression - dt * g_suppressionDecay);
     }
+    vignette_dx11::SetState(g_vigPreview ? 1.0f : g_suppression, g_vigTimeSec, g_vigParams);
 
     if (g_showHud && g_hudId != 0 && g_hudSet && g_hudShow && (now - g_lastHudUpdate >= 50)) {
         g_lastHudUpdate = now;
@@ -353,6 +413,79 @@ void ResolveOptional(HMODULE mod, Fn& out, const char* name) {
     out = reinterpret_cast<Fn>(GetProcAddress(mod, name));
 }
 
+void __cdecl OnMenuToggleEnabled(std::uint32_t /*menu*/, std::uint32_t /*item*/, int value, void* /*user*/) {
+    g_enabled = (value != 0);
+}
+
+void __cdecl OnMenuToggleWindow(std::uint32_t /*menu*/, std::uint32_t /*item*/, int value, void* /*user*/) {
+    if (g_drawShow) {
+        g_drawShow(kMenuTitle, value != 0 ? 1 : 0);
+    }
+}
+
+void __cdecl OnDrawUI(void* /*user*/) {
+    if (!g_drawToggle || !g_drawSlider || !g_drawText || !g_drawRect || !g_drawSpacing) {
+        return;
+    }
+
+    int enabledInt = g_enabled ? 1 : 0;
+    if (g_drawToggle("Enable Suppression", &enabledInt)) {
+        g_enabled = (enabledInt != 0);
+        if (g_menuId != 0 && g_menuSetValue) {
+            g_menuSetValue(g_menuId, "Enable Suppression", enabledInt);
+        }
+    }
+
+    int showHudInt = g_showHud ? 1 : 0;
+    if (g_drawToggle("Show HUD Indicator", &showHudInt)) {
+        g_showHud = (showHudInt != 0);
+        if (!g_showHud && g_hudId != 0 && g_hudShow) {
+            g_hudShow(g_hudId, 0);
+        }
+    }
+
+    char label[64]{};
+    std::snprintf(label, sizeof(label), "Suppression: %.0f%%", g_suppression * 100.0f);
+    g_drawText(label);
+    g_drawRect(220.0f * g_suppression, 8.0f, g_suppression > 0.65f ? kDrawColWarn : kDrawColHi, 220.0f);
+    g_drawSpacing();
+
+    g_drawSlider("Near-Miss Radius (m)", &g_nearMissRadius, 0.5f, 10.0f);
+    g_drawSlider("Suppression Decay (/s)", &g_suppressionDecay, 0.05f, 2.0f);
+    g_drawSlider("Suppression Gain", &g_suppressionGain, 0.05f, 1.0f);
+    g_drawSlider("Camera Shake (deg)", &g_maxCameraShakeDeg, 0.0f, 5.0f);
+
+    if (g_drawSeparator) {
+        g_drawSeparator();
+    } else {
+        g_drawSpacing();
+    }
+    g_drawText("Vignette");
+
+    int vigEnabled = g_vigParams.enabled ? 1 : 0;
+    if (g_drawToggle("Enable Vignette", &vigEnabled)) {
+        g_vigParams.enabled = (vigEnabled != 0);
+    }
+
+    int vigPreview = g_vigPreview ? 1 : 0;
+    if (g_drawToggle("Preview Vignette (Test)", &vigPreview)) {
+        g_vigPreview = (vigPreview != 0);
+    }
+
+    g_drawSlider("Vignette Intensity", &g_vigParams.intensity, 0.0f, 1.0f);
+    g_drawSlider("Vignette Clear Radius", &g_vigParams.radius, 0.15f, 0.95f);
+    g_drawSlider("Vignette Softness", &g_vigParams.softness, 0.05f, 0.80f);
+    g_drawSlider("Vignette Curve", &g_vigParams.curve, 0.50f, 2.50f);
+    g_drawSlider("Vignette Pulse", &g_vigParams.pulse, 0.0f, 1.0f);
+    g_drawSlider("Vignette Red", &g_vigParams.colorR, 0.0f, 1.0f);
+    g_drawSlider("Vignette Green", &g_vigParams.colorG, 0.0f, 1.0f);
+    g_drawSlider("Vignette Blue", &g_vigParams.colorB, 0.0f, 1.0f);
+
+    if (g_drawButton && g_drawButton("Reset Vignette Defaults")) {
+        g_vigParams = vignette_dx11::VignetteParams{};
+    }
+}
+
 void PluginStartup(HMODULE hModule) {
     LoadConfig(hModule);
 
@@ -374,10 +507,43 @@ void PluginStartup(HMODULE hModule) {
     ResolveOptional(g_scriptHookModule, g_hudColour, "ShHudColour");
     ResolveOptional(g_scriptHookModule, g_hudShow, "ShHudShow");
 
-    if (g_showHud && g_hudCreate) {
+    ResolveOptional(g_scriptHookModule, g_menuCreate, "ShMenuCreate");
+    ResolveOptional(g_scriptHookModule, g_menuToggle, "ShMenuToggle");
+    ResolveOptional(g_scriptHookModule, g_menuSetValue, "ShMenuSetValue");
+    ResolveOptional(g_scriptHookModule, g_menuDestroy, "ShMenuDestroy");
+
+    ResolveOptional(g_scriptHookModule, g_drawAdd, "ShDrawAdd");
+    ResolveOptional(g_scriptHookModule, g_drawDel, "ShDrawDel");
+    ResolveOptional(g_scriptHookModule, g_drawShow, "ShDrawShow");
+    ResolveOptional(g_scriptHookModule, g_drawText, "ShDrawText");
+    ResolveOptional(g_scriptHookModule, g_drawSpacing, "ShDrawSpacing");
+    ResolveOptional(g_scriptHookModule, g_drawRect, "ShDrawRect");
+    ResolveOptional(g_scriptHookModule, g_drawToggle, "ShDrawToggle");
+    ResolveOptional(g_scriptHookModule, g_drawSlider, "ShDrawSlider");
+    ResolveOptional(g_scriptHookModule, g_drawButton, "ShDrawButton");
+    ResolveOptional(g_scriptHookModule, g_drawSeparator, "ShDrawSeparator");
+
+    if (g_hudCreate) {
         g_hudId = g_hudCreate("GRW_Suppression_GPT", kHudBottomLeft, 10);
         if (g_hudId != 0 && g_hudShow) {
             g_hudShow(g_hudId, 0);
+        }
+    }
+
+    if (g_menuCreate && g_menuToggle) {
+        g_menuId = g_menuCreate(kMenuTitle);
+        if (g_menuId != 0) {
+            g_menuToggle(g_menuId, "Enable Suppression", g_enabled ? 1 : 0, OnMenuToggleEnabled, nullptr);
+            if (g_drawAdd && g_drawShow) {
+                g_menuToggle(g_menuId, "Settings Window", 0, OnMenuToggleWindow, nullptr);
+            }
+        }
+    }
+
+    if (g_drawAdd && g_drawShow) {
+        g_drawAdded = (g_drawAdd(kMenuTitle, OnDrawUI, nullptr) != 0);
+        if (g_drawAdded) {
+            g_drawShow(kMenuTitle, 0);
         }
     }
 
@@ -389,10 +555,19 @@ void PluginStartup(HMODULE hModule) {
 void PluginShutdown(bool processTerminating) {
     if (!processTerminating) {
         ReleaseCamera();
+        if (g_drawAdded && g_drawDel) {
+            g_drawDel(kMenuTitle);
+            g_drawAdded = false;
+        }
+        if (g_menuId != 0 && g_menuDestroy) {
+            g_menuDestroy(g_menuId);
+            g_menuId = 0;
+        }
         if (g_hudId != 0 && g_hudShow) {
             g_hudShow(g_hudId, 0);
         }
     }
+    vignette_dx11::RemoveHook(processTerminating);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {

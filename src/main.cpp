@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "scripthook.h" // From GameXueRen/grw-scripthook
+#include "vignette_dx11.h"
 
 SH_REQUIRES_API(SH_API_VERSION);
 
@@ -45,7 +46,9 @@ struct ShApi {
     decltype(&::ShDrawShow)                DrawShow                = nullptr;
     decltype(&::ShDrawText)                DrawText                = nullptr;
     decltype(&::ShDrawSpacing)             DrawSpacing             = nullptr;
+    decltype(&::ShDrawSeparator)           DrawSeparator           = nullptr;
     decltype(&::ShDrawRect)                DrawRect                = nullptr;
+    decltype(&::ShDrawButton)              DrawButton              = nullptr;
     decltype(&::ShDrawToggle)              DrawToggle              = nullptr;
     decltype(&::ShDrawSlider)              DrawSlider              = nullptr;
     decltype(&::ShCameraHookInstall)       CameraHookInstall       = nullptr;
@@ -96,7 +99,9 @@ bool InitShApi() {
     ok &= ResolveSh(mod, g_sh.DrawShow,                "ShDrawShow");
     ok &= ResolveSh(mod, g_sh.DrawText,                "ShDrawText");
     ok &= ResolveSh(mod, g_sh.DrawSpacing,             "ShDrawSpacing");
+    ResolveSh(mod, g_sh.DrawSeparator,                 "ShDrawSeparator");
     ok &= ResolveSh(mod, g_sh.DrawRect,                "ShDrawRect");
+    ResolveSh(mod, g_sh.DrawButton,                    "ShDrawButton");
     ok &= ResolveSh(mod, g_sh.DrawToggle,              "ShDrawToggle");
     ok &= ResolveSh(mod, g_sh.DrawSlider,              "ShDrawSlider");
     ok &= ResolveSh(mod, g_sh.CameraHookInstall,       "ShCameraHookInstall");
@@ -118,6 +123,19 @@ std::atomic<float> g_holdDuration{0.55f};    // Delay before decay begins (secon
 std::atomic<float> g_flinchStrength{1.0f};   // Multiplier for camera roll/pitch kick
 std::atomic<float> g_swayStrength{1.0f};     // Multiplier for sustained aim sway
 std::atomic<float> g_fovPunchStrength{3.5f}; // Degrees of FOV narrowing at max suppression
+
+// --- Live Tunable Vignette Settings ---
+std::atomic<bool>  g_vigEnabled{true};
+std::atomic<bool>  g_vigPreview{false};      // Temporary live preview for tuning in safe areas
+std::atomic<float> g_vigIntensity{0.78f};    // Max corner alpha (0.0 - 1.0)
+std::atomic<float> g_vigRadius{0.45f};       // Inner clear radius at max suppression (0.15 - 0.95)
+std::atomic<float> g_vigSoftness{0.38f};     // Edge feathering width (0.05 - 0.80)
+std::atomic<float> g_vigCurve{1.0f};         // Response curve exponent (0.50 - 2.50)
+std::atomic<float> g_vigPulse{0.15f};        // Subtle heartbeat pulse (0.0 - 1.0)
+std::atomic<float> g_vigColorR{0.0f};        // Tint R (0.0 - 1.0)
+std::atomic<float> g_vigColorG{0.0f};        // Tint G (0.0 - 1.0)
+std::atomic<float> g_vigColorB{0.0f};        // Tint B (0.0 - 1.0)
+float              g_vigTimeSec = 0.0f;
 
 // --- Runtime State (guarded by g_stateLock where shared across threads) ---
 CRITICAL_SECTION g_stateLock;
@@ -141,6 +159,11 @@ bool             g_timerInit      = false;
 
 // UI handles
 uint32_t         g_menuId         = 0;
+
+// --- INI Persistence ---
+char             g_iniPath[MAX_PATH]    = {};
+std::atomic<bool> g_configDirty{false};
+std::atomic<ULONGLONG> g_lastConfigEditTick{0};
 
 // --- Shared Memory for Optional ReShade Vignette/Blur ---
 HANDLE           g_hMapFile       = nullptr;
@@ -210,19 +233,89 @@ float ReadIniFloat(const char* iniPath, const char* section, const char* key, fl
 }
 
 void LoadConfig(HMODULE hModule) {
-    char iniPath[MAX_PATH]{};
-    BuildIniPath(hModule, iniPath, MAX_PATH, "GRW_Suppression.ini");
+    BuildIniPath(hModule, g_iniPath, MAX_PATH, "GRW_Suppression.ini");
 
     constexpr const char* kSection = "Suppression";
-    int enabled = GetPrivateProfileIntA(kSection, "Enabled", 1, iniPath);
+    int enabled = GetPrivateProfileIntA(kSection, "Enabled", 1, g_iniPath);
     g_enabled.store(enabled != 0, std::memory_order_relaxed);
-    g_maxRadius.store(ReadIniFloat(iniPath, kSection, "TriggerRadius", 3.5f, 1.0f, 8.0f), std::memory_order_relaxed);
-    g_buildRate.store(ReadIniFloat(iniPath, kSection, "BuildupPerShot", 0.30f, 0.05f, 0.80f), std::memory_order_relaxed);
-    g_decayRate.store(ReadIniFloat(iniPath, kSection, "DecayRate", 0.22f, 0.05f, 1.00f), std::memory_order_relaxed);
-    g_holdDuration.store(ReadIniFloat(iniPath, kSection, "HoldDuration", 0.55f, 0.0f, 2.0f), std::memory_order_relaxed);
-    g_flinchStrength.store(ReadIniFloat(iniPath, kSection, "FlinchStrength", 1.0f, 0.0f, 3.0f), std::memory_order_relaxed);
-    g_swayStrength.store(ReadIniFloat(iniPath, kSection, "AimSwayStrength", 1.0f, 0.0f, 3.0f), std::memory_order_relaxed);
-    g_fovPunchStrength.store(ReadIniFloat(iniPath, kSection, "TunnelFovPunch", 3.5f, 0.0f, 10.0f), std::memory_order_relaxed);
+    g_maxRadius.store(ReadIniFloat(g_iniPath, kSection, "TriggerRadius", 3.5f, 1.0f, 8.0f), std::memory_order_relaxed);
+    g_buildRate.store(ReadIniFloat(g_iniPath, kSection, "BuildupPerShot", 0.30f, 0.05f, 0.80f), std::memory_order_relaxed);
+    g_decayRate.store(ReadIniFloat(g_iniPath, kSection, "DecayRate", 0.22f, 0.05f, 1.00f), std::memory_order_relaxed);
+    g_holdDuration.store(ReadIniFloat(g_iniPath, kSection, "HoldDuration", 0.55f, 0.0f, 2.0f), std::memory_order_relaxed);
+    g_flinchStrength.store(ReadIniFloat(g_iniPath, kSection, "FlinchStrength", 1.0f, 0.0f, 3.0f), std::memory_order_relaxed);
+    g_swayStrength.store(ReadIniFloat(g_iniPath, kSection, "AimSwayStrength", 1.0f, 0.0f, 3.0f), std::memory_order_relaxed);
+    g_fovPunchStrength.store(ReadIniFloat(g_iniPath, kSection, "TunnelFovPunch", 3.5f, 0.0f, 10.0f), std::memory_order_relaxed);
+
+    constexpr const char* kVigSection = "Vignette";
+    g_vigEnabled.store(GetPrivateProfileIntA(kVigSection, "Enabled", 1, g_iniPath) != 0, std::memory_order_relaxed);
+    g_vigIntensity.store(ReadIniFloat(g_iniPath, kVigSection, "Intensity", 0.78f, 0.0f, 1.0f), std::memory_order_relaxed);
+    g_vigRadius.store(ReadIniFloat(g_iniPath, kVigSection, "Radius", 0.45f, 0.15f, 0.95f), std::memory_order_relaxed);
+    g_vigSoftness.store(ReadIniFloat(g_iniPath, kVigSection, "Softness", 0.38f, 0.05f, 0.80f), std::memory_order_relaxed);
+    g_vigCurve.store(ReadIniFloat(g_iniPath, kVigSection, "Curve", 1.0f, 0.50f, 2.50f), std::memory_order_relaxed);
+    g_vigPulse.store(ReadIniFloat(g_iniPath, kVigSection, "Pulse", 0.15f, 0.0f, 1.0f), std::memory_order_relaxed);
+    g_vigColorR.store(ReadIniFloat(g_iniPath, kVigSection, "ColorR", 0.0f, 0.0f, 1.0f), std::memory_order_relaxed);
+    g_vigColorG.store(ReadIniFloat(g_iniPath, kVigSection, "ColorG", 0.0f, 0.0f, 1.0f), std::memory_order_relaxed);
+    g_vigColorB.store(ReadIniFloat(g_iniPath, kVigSection, "ColorB", 0.0f, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+void WriteIniFloat(const char* section, const char* key, float val) {
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%.2f", val);
+    WritePrivateProfileStringA(section, key, buf, g_iniPath);
+}
+
+void SaveConfig() {
+    if (g_iniPath[0] == '\0') {
+        return;
+    }
+    constexpr const char* kSection = "Suppression";
+    WritePrivateProfileStringA(
+        kSection, "Enabled",
+        g_enabled.load(std::memory_order_relaxed) ? "1" : "0",
+        g_iniPath
+    );
+    WriteIniFloat(kSection, "TriggerRadius", g_maxRadius.load(std::memory_order_relaxed));
+    WriteIniFloat(kSection, "BuildupPerShot", g_buildRate.load(std::memory_order_relaxed));
+    WriteIniFloat(kSection, "DecayRate", g_decayRate.load(std::memory_order_relaxed));
+    WriteIniFloat(kSection, "HoldDuration", g_holdDuration.load(std::memory_order_relaxed));
+    WriteIniFloat(kSection, "FlinchStrength", g_flinchStrength.load(std::memory_order_relaxed));
+    WriteIniFloat(kSection, "AimSwayStrength", g_swayStrength.load(std::memory_order_relaxed));
+    WriteIniFloat(kSection, "TunnelFovPunch", g_fovPunchStrength.load(std::memory_order_relaxed));
+
+    constexpr const char* kVigSection = "Vignette";
+    WritePrivateProfileStringA(
+        kVigSection, "Enabled",
+        g_vigEnabled.load(std::memory_order_relaxed) ? "1" : "0",
+        g_iniPath
+    );
+    WriteIniFloat(kVigSection, "Intensity", g_vigIntensity.load(std::memory_order_relaxed));
+    WriteIniFloat(kVigSection, "Radius", g_vigRadius.load(std::memory_order_relaxed));
+    WriteIniFloat(kVigSection, "Softness", g_vigSoftness.load(std::memory_order_relaxed));
+    WriteIniFloat(kVigSection, "Curve", g_vigCurve.load(std::memory_order_relaxed));
+    WriteIniFloat(kVigSection, "Pulse", g_vigPulse.load(std::memory_order_relaxed));
+    WriteIniFloat(kVigSection, "ColorR", g_vigColorR.load(std::memory_order_relaxed));
+    WriteIniFloat(kVigSection, "ColorG", g_vigColorG.load(std::memory_order_relaxed));
+    WriteIniFloat(kVigSection, "ColorB", g_vigColorB.load(std::memory_order_relaxed));
+    g_configDirty.store(false, std::memory_order_relaxed);
+}
+
+vignette_dx11::VignetteParams SnapshotVignetteParams() {
+    vignette_dx11::VignetteParams p{};
+    p.enabled = g_vigEnabled.load(std::memory_order_relaxed);
+    p.intensity = g_vigIntensity.load(std::memory_order_relaxed);
+    p.radius = g_vigRadius.load(std::memory_order_relaxed);
+    p.softness = g_vigSoftness.load(std::memory_order_relaxed);
+    p.curve = g_vigCurve.load(std::memory_order_relaxed);
+    p.pulse = g_vigPulse.load(std::memory_order_relaxed);
+    p.colorR = g_vigColorR.load(std::memory_order_relaxed);
+    p.colorG = g_vigColorG.load(std::memory_order_relaxed);
+    p.colorB = g_vigColorB.load(std::memory_order_relaxed);
+    return p;
+}
+
+void MarkConfigDirty() {
+    g_lastConfigEditTick.store(GetTickCount64(), std::memory_order_relaxed);
+    g_configDirty.store(true, std::memory_order_relaxed);
 }
 
 float DistPoint(ShVec3 a, ShVec3 b) {
@@ -363,10 +456,21 @@ void OnUpdate(void* /*user*/) {
         if (!g_sh.CameraReady()) {
             g_sh.CameraHookInstall();
         }
+        vignette_dx11::InstallHook();
     }
 
     float dt = ComputeDeltaTime();
+    g_vigTimeSec += dt;
+    if (g_configDirty.load(std::memory_order_relaxed)) {
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG lastEdit = g_lastConfigEditTick.load(std::memory_order_relaxed);
+        if (now - lastEdit >= 400) {
+            SaveConfig();
+        }
+    }
     bool allowed = g_enabled.load(std::memory_order_relaxed) && (g_sh.PluginAllowed() != 0);
+    bool preview = g_vigPreview.load(std::memory_order_relaxed);
+    vignette_dx11::VignetteParams vigParams = SnapshotVignetteParams();
 
     if (!allowed) {
         EnterCriticalSection(&g_stateLock);
@@ -378,6 +482,7 @@ void OnUpdate(void* /*user*/) {
 
         g_swayPhase = 0.0f;
         if (g_pSharedSupp) *g_pSharedSupp = 0.0f;
+        vignette_dx11::SetState(0.0f, g_vigTimeSec, vigParams);
         ReleaseCameraOverrides();
         return;
     }
@@ -385,6 +490,7 @@ void OnUpdate(void* /*user*/) {
     // Do not fight the engine camera in menus, drone, binoculars, map, or loadout
     if (g_sh.InPauseMenu() || g_sh.InDrone() || g_sh.InBinocular() ||
         g_sh.InMap() || g_sh.InLoadout() || g_sh.MenuIsOpen()) {
+        vignette_dx11::SetState(preview ? 1.0f : 0.0f, g_vigTimeSec, vigParams);
         ReleaseCameraOverrides();
         return;
     }
@@ -416,6 +522,7 @@ void OnUpdate(void* /*user*/) {
     if (g_pSharedSupp) {
         *g_pSharedSupp = suppression;
     }
+    vignette_dx11::SetState(preview ? 1.0f : suppression, g_vigTimeSec, vigParams);
 
     if (suppression > 0.005f || std::fabs(flinchRoll) > 0.005f || std::fabs(flinchPitch) > 0.005f) {
         g_swayPhase += dt * (3.2f + suppression * 4.5f);
@@ -466,6 +573,7 @@ void OnUpdate(void* /*user*/) {
 
 void OnMenuToggleEnabled(uint32_t /*menu*/, uint32_t /*item*/, int value, void* /*user*/) {
     g_enabled.store(value != 0, std::memory_order_relaxed);
+    MarkConfigDirty();
 }
 
 void OnMenuToggleWindow(uint32_t /*menu*/, uint32_t /*item*/, int value, void* /*user*/) {
@@ -480,6 +588,7 @@ void OnDrawUI(void* /*user*/) {
         if (g_menuId != 0) {
             g_sh.MenuSetValue(g_menuId, "Enable Suppression", enabledInt);
         }
+        MarkConfigDirty();
     }
 
     float supp = 0.0f;
@@ -496,36 +605,122 @@ void OnDrawUI(void* /*user*/) {
     float maxRadius = g_maxRadius.load(std::memory_order_relaxed);
     if (g_sh.DrawSlider("Trigger Radius (m)", &maxRadius, 1.0f, 8.0f)) {
         g_maxRadius.store(maxRadius, std::memory_order_relaxed);
+        MarkConfigDirty();
     }
 
     float buildRate = g_buildRate.load(std::memory_order_relaxed);
     if (g_sh.DrawSlider("Buildup Per Shot", &buildRate, 0.05f, 0.80f)) {
         g_buildRate.store(buildRate, std::memory_order_relaxed);
+        MarkConfigDirty();
     }
 
     float decayRate = g_decayRate.load(std::memory_order_relaxed);
     if (g_sh.DrawSlider("Decay Rate (/sec)", &decayRate, 0.05f, 1.00f)) {
         g_decayRate.store(decayRate, std::memory_order_relaxed);
+        MarkConfigDirty();
     }
 
     float holdDuration = g_holdDuration.load(std::memory_order_relaxed);
     if (g_sh.DrawSlider("Hold Duration (sec)", &holdDuration, 0.0f, 2.0f)) {
         g_holdDuration.store(holdDuration, std::memory_order_relaxed);
+        MarkConfigDirty();
     }
 
     float flinchStrength = g_flinchStrength.load(std::memory_order_relaxed);
     if (g_sh.DrawSlider("Flinch Strength", &flinchStrength, 0.0f, 3.0f)) {
         g_flinchStrength.store(flinchStrength, std::memory_order_relaxed);
+        MarkConfigDirty();
     }
 
     float swayStrength = g_swayStrength.load(std::memory_order_relaxed);
     if (g_sh.DrawSlider("Aim Sway Strength", &swayStrength, 0.0f, 3.0f)) {
         g_swayStrength.store(swayStrength, std::memory_order_relaxed);
+        MarkConfigDirty();
     }
 
     float fovPunch = g_fovPunchStrength.load(std::memory_order_relaxed);
     if (g_sh.DrawSlider("Tunnel FOV Punch (deg)", &fovPunch, 0.0f, 10.0f)) {
         g_fovPunchStrength.store(fovPunch, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    if (g_sh.DrawSeparator) {
+        g_sh.DrawSeparator();
+    } else {
+        g_sh.DrawSpacing();
+    }
+    g_sh.DrawText("Vignette");
+
+    int vigEnabled = g_vigEnabled.load(std::memory_order_relaxed) ? 1 : 0;
+    if (g_sh.DrawToggle("Enable Vignette", &vigEnabled)) {
+        g_vigEnabled.store(vigEnabled != 0, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    int vigPreview = g_vigPreview.load(std::memory_order_relaxed) ? 1 : 0;
+    if (g_sh.DrawToggle("Preview Vignette (Test)", &vigPreview)) {
+        g_vigPreview.store(vigPreview != 0, std::memory_order_relaxed);
+    }
+
+    float vigIntensity = g_vigIntensity.load(std::memory_order_relaxed);
+    if (g_sh.DrawSlider("Vignette Intensity", &vigIntensity, 0.0f, 1.0f)) {
+        g_vigIntensity.store(vigIntensity, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    float vigRadius = g_vigRadius.load(std::memory_order_relaxed);
+    if (g_sh.DrawSlider("Vignette Clear Radius", &vigRadius, 0.15f, 0.95f)) {
+        g_vigRadius.store(vigRadius, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    float vigSoftness = g_vigSoftness.load(std::memory_order_relaxed);
+    if (g_sh.DrawSlider("Vignette Softness", &vigSoftness, 0.05f, 0.80f)) {
+        g_vigSoftness.store(vigSoftness, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    float vigCurve = g_vigCurve.load(std::memory_order_relaxed);
+    if (g_sh.DrawSlider("Vignette Curve", &vigCurve, 0.50f, 2.50f)) {
+        g_vigCurve.store(vigCurve, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    float vigPulse = g_vigPulse.load(std::memory_order_relaxed);
+    if (g_sh.DrawSlider("Vignette Pulse", &vigPulse, 0.0f, 1.0f)) {
+        g_vigPulse.store(vigPulse, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    float vigR = g_vigColorR.load(std::memory_order_relaxed);
+    if (g_sh.DrawSlider("Vignette Red", &vigR, 0.0f, 1.0f)) {
+        g_vigColorR.store(vigR, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    float vigG = g_vigColorG.load(std::memory_order_relaxed);
+    if (g_sh.DrawSlider("Vignette Green", &vigG, 0.0f, 1.0f)) {
+        g_vigColorG.store(vigG, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    float vigB = g_vigColorB.load(std::memory_order_relaxed);
+    if (g_sh.DrawSlider("Vignette Blue", &vigB, 0.0f, 1.0f)) {
+        g_vigColorB.store(vigB, std::memory_order_relaxed);
+        MarkConfigDirty();
+    }
+
+    if (g_sh.DrawButton && g_sh.DrawButton("Reset Vignette Defaults")) {
+        g_vigEnabled.store(true, std::memory_order_relaxed);
+        g_vigIntensity.store(0.78f, std::memory_order_relaxed);
+        g_vigRadius.store(0.45f, std::memory_order_relaxed);
+        g_vigSoftness.store(0.38f, std::memory_order_relaxed);
+        g_vigCurve.store(1.0f, std::memory_order_relaxed);
+        g_vigPulse.store(0.15f, std::memory_order_relaxed);
+        g_vigColorR.store(0.0f, std::memory_order_relaxed);
+        g_vigColorG.store(0.0f, std::memory_order_relaxed);
+        g_vigColorB.store(0.0f, std::memory_order_relaxed);
+        MarkConfigDirty();
     }
 }
 
@@ -558,6 +753,10 @@ void PluginStartup(HMODULE hModule) {
 }
 
 void PluginShutdown(bool processTerminating) {
+    if (g_configDirty.load(std::memory_order_relaxed)) {
+        SaveConfig();
+    }
+
     if (g_apiReady && !processTerminating) {
         g_sh.OffHit(OnBulletHit);
         g_sh.UnregisterFrameCallback(OnUpdate);
@@ -570,6 +769,7 @@ void PluginShutdown(bool processTerminating) {
     }
 
     CleanupSharedMemory();
+    vignette_dx11::RemoveHook(processTerminating);
 
     if (g_lockInit) {
         DeleteCriticalSection(&g_stateLock);
